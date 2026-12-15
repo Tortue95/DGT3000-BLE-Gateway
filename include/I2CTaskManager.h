@@ -19,6 +19,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
+#include <atomic>
 #include "BLEGatewayTypes.h"
 #include "QueueManager.h"
 #include "DGT3000.h"
@@ -106,14 +107,22 @@ public:
      * @return true if configured, false otherwise.
      */
     bool isDGT3000Configured() const;
+
+    /**
+     * @brief True while the clock is jammed: it accepts bytes but never answers.
+     * Switching the clock off for ~5 s (jack left in) clears it.
+     */
+    bool isClockStuck() const { return _stuckFailures >= DGT_STUCK_SIGNAL_AFTER; }
     
     /**
-     * @brief Callback for when a BLE client connects. Triggers DGT3000 initialization.
+     * @brief Called from the BLE stack when a client connects. Only records the
+     * change; the I2C task does any clock I/O, so the wired connection has one owner.
      */
     void onBLEConnected();
     
     /**
-     * @brief Callback for when a BLE client disconnects. Triggers DGT3000 cleanup.
+     * @brief Called from the BLE stack when a client disconnects. Only records the
+     * change; the clock is left running so a dropped phone can reconnect mid-game.
      */
     void onBLEDisconnected();
     
@@ -168,7 +177,9 @@ private:
     I2CTaskState _taskState; ///< Current state of the I2C task.
     ConnectionState _dgtConnectionState; ///< Connection state of the DGT3000.
     bool _dgtConfigured; ///< Flag indicating if the DGT3000 is configured.
-    bool _bleConnected; ///< Flag indicating if a BLE client is connected.
+    std::atomic<bool> _bleConnected; ///< Flag indicating if a BLE client is connected (written by the BLE task).
+    std::atomic<bool> _blePendingConnect; ///< Set by the BLE task, handled by the I2C task.
+    std::atomic<bool> _blePendingDisconnect; ///< Set by the BLE task, handled by the I2C task.
     
     // Timing and Recovery
     uint32_t _lastUpdateTime; ///< Timestamp of the last task loop.
@@ -198,6 +209,12 @@ private:
     // Synchronization
     SemaphoreHandle_t _stateMutex; ///< Mutex for thread-safe state access.
     bool _initializingDGT; ///< Flag to prevent concurrent initialization attempts.
+    bool _dgtEverConfigured; ///< True once the clock has been configured at least once since boot.
+    uint32_t _lastProbeTime; ///< Timestamp of the last liveness probe.
+    uint8_t _probeFailures; ///< Consecutive failed liveness probes.
+    uint16_t _configFailures; ///< Consecutive failed connection attempts.
+    void handleStuckClock();
+    volatile uint16_t _stuckFailures; ///< Consecutive attempts where the clock ACKed bytes but sent nothing back.
     int _lastDGTUpdateResult; ///< Stores the result of the last DGT3000 operation.
 
     // Reusable JSON documents to reduce stack allocation
@@ -212,6 +229,8 @@ private:
     void processCommand();
     void handleEvents();
     void monitorConnection();
+    void checkClockLiveness();
+    void processBLEStateChanges();
     
     // Command Processing
     bool executeCommand(const char* id, const char* commandName, const JsonObjectConst& params);

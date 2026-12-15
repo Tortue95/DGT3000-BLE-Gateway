@@ -161,6 +161,12 @@ void cleanupSystem() {
 void onBLEConnected() {
     log_i("BLE Client connected");
     
+    // The gateway no longer reboots between clients: drop events and responses
+    // that were meant for a previous client (or queued while nobody was connected).
+    if (g_queueManager) {
+        g_queueManager->flushEventQueue();
+        g_queueManager->flushResponseQueue();
+    }
     if (g_i2cTaskManager) g_i2cTaskManager->onBLEConnected();
     
     g_systemStatus.systemState = SystemState::ACTIVE;
@@ -171,15 +177,14 @@ void onBLEConnected() {
  * @brief Callback executed when a BLE client disconnects.
  */
 void onBLEDisconnected() {
-    log_i("BLE Client disconnected. Rebooting system...");
+    log_i("BLE Client disconnected. Clock keeps running; advertising for a new client.");
     
+    // The clock is not powered off and the gateway does not reboot: a Bluetooth drop
+    // mid-game keeps the clock's times, and the client can simply reconnect.
     if (g_i2cTaskManager) g_i2cTaskManager->onBLEDisconnected();
     
     g_systemStatus.systemState = SystemState::IDLE;
     g_systemStatus.updateActivity();
-
-    // Restart the ESP32 to ensure a clean state for the next connection.
-    ESP.restart(); 
 }
 
 // =============================================================================
@@ -216,6 +221,8 @@ void processSystemTasks() {
             if (g_bleService && g_bleService->isConnected()) {
                 newState = LED_STATE_CLIENT_CONNECTED;
             }
+        } else if (g_i2cTaskManager && g_i2cTaskManager->isClockStuck()) {
+            newState = LED_STATE_DGT_STUCK;
         }
         
         g_ledManager->setState(newState);

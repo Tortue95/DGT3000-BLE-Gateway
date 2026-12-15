@@ -30,8 +30,9 @@ The gateway follows a specific startup and connection sequence to ensure that it
     *   The system is now fully active and ready to process commands.
 
 4.  **BLE Client Disconnects**:
-    *   When the client disconnects, the gateway sends a power-off command to the DGT3000.
-    *   The **ESP32 automatically reboots**. This ensures the system returns to a clean, predictable state, ready for the next session, starting again at step 1.
+    *   When the client disconnects, the gateway leaves the DGT3000 running and under central control, so the clock keeps its times (e.g. if the phone's Bluetooth drops mid-game).
+    *   Commands still queued from the old client are discarded, and the gateway advertises again. When a client reconnects, stale events and responses are flushed and the session continues.
+    *   Bluetooth callbacks never talk to the clock directly: they only flag the change, and the I2C task (Core 0) does all clock I/O.
 
 This lifecycle ensures that a client can only connect when the gateway has a valid, active connection to the DGT3000, preventing connection errors and improving user experience.
 

@@ -31,12 +31,19 @@ I2CTaskManager::I2CTaskManager(QueueManager* queueMgr, SystemStatus* status)
       _dgtConnectionState(ConnectionState::DISCONNECTED),
       _dgtConfigured(false),
       _bleConnected(false),
+      _blePendingConnect(false),
+      _blePendingDisconnect(false),
       _lastUpdateTime(0),
       _lastRecoveryAttempt(0),
       _recoveryAttempts(0),
       _connectionStartTime(0),
       _stateMutex(nullptr),
-      _initializingDGT(false)
+      _initializingDGT(false),
+      _dgtEverConfigured(false),
+      _lastProbeTime(0),
+      _probeFailures(0),
+      _configFailures(0),
+      _stuckFailures(0)
 {
     // Initialize all state and monitoring structures.
     _stats = I2CTaskStats();
@@ -170,23 +177,40 @@ bool I2CTaskManager::initializeDGT3000() {
     logI("Initializing DGT3000 connection...");
     _connectionStartTime = millis();
     
-    // Step 1: Initialize the DGT3000 hardware (I2C buses).
-    if (!_dgt3000->begin(DGT3000_MASTER_SDA_PIN, DGT3000_MASTER_SCL_PIN, DGT3000_SLAVE_SDA_PIN, DGT3000_SLAVE_SCL_PIN)) {
-        logE("Failed to initialize DGT3000 hardware");
-        _initializingDGT = false;
-        return false;
+    // Step 1: Initialize the DGT3000 hardware (I2C buses) once and reuse it across
+    // retries: rebuilding the drivers on every attempt drops messages from the clock.
+    if (!_dgt3000->isInitialized()) {
+        if (!_dgt3000->begin(DGT3000_MASTER_SDA_PIN, DGT3000_MASTER_SCL_PIN, DGT3000_SLAVE_SDA_PIN, DGT3000_SLAVE_SCL_PIN)) {
+            logE("Failed to initialize DGT3000 hardware");
+            _initializingDGT = false;
+            return false;
+        }
+        delay(100); // Small delay for stability after hardware init.
     }
-    delay(100); // Small delay for stability after hardware init.
 
     // Step 2: Perform the configuration handshake.
     if (!configureDGT3000()) {
         logE("Failed to configure DGT3000");
+        handleStuckClock();
+        // If the clock keeps failing, the ESP's own I2C peripherals may be wedged
+        // (e.g. after a bus timeout while the jack was being inserted): rebuild them.
+        // "Nothing answering" just means unplugged: don't reset (and pulse) the bus for that.
+        if (_dgt3000->getLastError() != DGT_ERROR_CLOCK_OFF &&
+            ++_configFailures % DGT_REINIT_AFTER_FAILURES == 0) {
+            logW("%u failed attempts in a row, resetting the I2C hardware", (unsigned)_configFailures);
+            _dgt3000->forceReinit();
+        }
         _initializingDGT = false;
         return false;
     }
+    _configFailures = 0;
+    _stuckFailures = 0;
     
     _dgtConnectionState = ConnectionState::CONNECTED;
     _dgtConfigured = true;
+    _dgtEverConfigured = true;
+    _probeFailures = 0;
+    _lastProbeTime = millis();
     
     if (_systemStatus) {
         _systemStatus->dgtConnectionState = _dgtConnectionState;
@@ -203,6 +227,24 @@ bool I2CTaskManager::initializeDGT3000() {
     
     _initializingDGT = false;
     return true;
+}
+
+void I2CTaskManager::handleStuckClock() {
+    // A hot plug-in can jam the clock: it ACKs every byte at I2C level but never
+    // answers (no ACK message, no hello). Only count attempts where nothing at all
+    // was heard, so a clock refusing control because its timers are running (it
+    // does answer, negatively) is not reported as jammed.
+    if (_dgt3000->getLastError() != DGT_ERROR_NO_ACK || _dgt3000->messagesHeardSinceConfigure() != 0) {
+        _stuckFailures = 0;
+        return;
+    }
+    _stuckFailures++;
+    // Nothing sent over I2C gets the clock out of this state (display text and
+    // power-off are ignored), so ask the user instead: the LED blinks red until
+    // the clock answers again or the jack is pulled.
+    if (_stuckFailures == DGT_STUCK_SIGNAL_AFTER) {
+        logW("Clock is jammed: switch it off and wait 5 seconds (jack stays in); the gateway switches it back on. LED blinks red until then");
+    }
 }
 
 void I2CTaskManager::cleanupDGT3000() {
@@ -239,19 +281,31 @@ bool I2CTaskManager::isDGT3000Configured() const {
 // CONNECTION STATE MANAGEMENT
 // =============================================================================
 
+// These two run on the BLE stack's task. They must not touch the DGT3000 driver,
+// which the I2C task may be using mid-transmission: they only post the change.
 void I2CTaskManager::onBLEConnected() {
-    logI("BLE connected.");
     _bleConnected = true;
-    
-    if (isDGT3000Connected() && _dgt3000) {
-        _dgt3000->displayText(" Connected ", 1);
-    }
+    _blePendingConnect = true;
 }
 
 void I2CTaskManager::onBLEDisconnected() {
-    logI("BLE disconnected, cleaning up DGT3000 and rebooting...");
     _bleConnected = false;
-    cleanupDGT3000();
+    _blePendingDisconnect = true;
+}
+
+void I2CTaskManager::processBLEStateChanges() {
+    // Disconnect first, so a quick drop-and-reconnect ends in the connected state.
+    if (_blePendingDisconnect.exchange(false)) {
+        logI("BLE disconnected. Clock left running; waiting for a client to reconnect.");
+        // Commands the old client queued but we haven't run yet are dropped.
+        if (_queueManager) _queueManager->flushRawCommandQueue();
+    }
+    if (_blePendingConnect.exchange(false)) {
+        logI("BLE connected.");
+        if (isDGT3000Connected() && _dgt3000) {
+            _dgt3000->displayText(" Connected ", 1);
+        }
+    }
 }
 
 // =============================================================================
@@ -276,6 +330,7 @@ void I2CTaskManager::runTask() {
         esp_task_wdt_reset();
         
         // Main task loop operations
+        processBLEStateChanges();
         processCommand();
         if (isDGT3000Connected()) {
             // If DGT is connected, handle events and monitor the connection.
@@ -364,9 +419,47 @@ void I2CTaskManager::handleEvents() {
 }
 
 void I2CTaskManager::monitorConnection() {
+    checkClockLiveness();
     if (shouldAttemptRecovery()) {
         attemptRecovery();
     }
+    updateConnectionState();
+}
+
+void I2CTaskManager::checkClockLiveness() {
+    // Detect an unplugged or switched-off clock without waiting for a BLE command
+    // to fail, so a re-plugged clock is put back under central control.
+    if (!_dgt3000 || !isDGT3000Connected()) return;
+    if (!_dgt3000->isInitialized()) {
+        // An I2C peripheral failed to restart: drop the connection now so the
+        // main loop rebuilds both peripherals with begin().
+        logW("DGT3000 I2C peripherals need re-initialization, reconnecting...");
+        _probeFailures = 0;
+        _dgtConnectionState = ConnectionState::DISCONNECTED;
+        _dgtConfigured = false;
+        generateConnectionStatusEvent(false, false);
+        updateConnectionState();
+        return;
+    }
+    if (_dgt3000->msSinceLastMessage() < DGT_LIVENESS_SILENCE_MS) {
+        _probeFailures = 0;
+        return;
+    }
+    uint32_t now = millis();
+    if (now - _lastProbeTime < DGT_PROBE_INTERVAL_MS) return;
+    _lastProbeTime = now;
+
+    if (_dgt3000->probe()) {
+        _probeFailures = 0;
+        return;
+    }
+    if (++_probeFailures < DGT_PROBE_MAX_FAILURES) return;
+
+    logW("DGT3000 not answering (unplugged or switched off), reconnecting...");
+    _probeFailures = 0;
+    _dgtConnectionState = ConnectionState::DISCONNECTED;
+    _dgtConfigured = false;
+    generateConnectionStatusEvent(false, false);
     updateConnectionState();
 }
 
@@ -511,7 +604,7 @@ bool I2CTaskManager::executeGetStatus(const char* id) {
     auto& result = _responseResultDoc;
     result["dgtConnected"] = isDGT3000Connected();
     result["dgtConfigured"] = isDGT3000Configured();
-    result["bleConnected"] = _bleConnected;
+    result["bleConnected"] = _bleConnected.load();
     result["lastUpdateTime"] = _lastUpdateTime;
     result["recoveryAttempts"] = _recoveryAttempts;
     
@@ -704,7 +797,8 @@ bool I2CTaskManager::configureDGT3000() {
     if (!_dgt3000) return false;
     
     logD("Configuring DGT3000...");
-    if (!_dgt3000->configure()) {
+    // Only zero the clock on the first connection; after an unplug/replug keep its time.
+    if (!_dgt3000->configure(!_dgtEverConfigured)) {
         logW("Failed to configure DGT3000");
         return false;
     }
@@ -726,7 +820,7 @@ void I2CTaskManager::handleDGT3000Error(int error) {
     }
     
     // If a communication error occurs, mark the clock as disconnected.
-    if (error == DGT_ERROR_I2C_COMM || error == DGT_ERROR_TIMEOUT || error == DGT_ERROR_NO_ACK || error == DGT_ERROR_CLOCK_OFF || error == DGT_ERROR_CRC || error == DGT_ERROR_NOT_CONFIGURED) {
+    if (error == DGT_ERROR_I2C_INIT || error == DGT_ERROR_I2C_COMM || error == DGT_ERROR_TIMEOUT || error == DGT_ERROR_NO_ACK || error == DGT_ERROR_CLOCK_OFF || error == DGT_ERROR_CRC || error == DGT_ERROR_NOT_CONFIGURED) {
         if (_dgtConnectionState == ConnectionState::CONNECTED) {
             logW("DGT3000 disconnected due to error.");
             _dgtConnectionState = ConnectionState::DISCONNECTED;
@@ -765,7 +859,12 @@ bool I2CTaskManager::performRecovery() {
         _dgtConnectionState = ConnectionState::CONNECTED;
         _dgtConfigured = true;
         _recoveryAttempts = 0;
+        _probeFailures = 0;
+        _lastProbeTime = millis();
         generateConnectionStatusEvent(true, true);
+        if (!_bleConnected) {
+            _dgt3000->displayText(" BT   WA|T");
+        }
         return true;
     }
     
@@ -823,7 +922,7 @@ void I2CTaskManager::printStatus() {
     logI("--- I2C Task Status ---");
     logI("Task State: %s", getI2CTaskStateString(_taskState));
     logI("DGT Connected: %s, Configured: %s", isDGT3000Connected() ? "YES" : "NO", isDGT3000Configured() ? "YES" : "NO");
-    logI("BLE Connected: %s", _bleConnected ? "YES" : "NO");
+    logI("BLE Connected: %s", _bleConnected.load() ? "YES" : "NO");
     logI("Recovery Attempts: %d", _recoveryAttempts);
 }
 

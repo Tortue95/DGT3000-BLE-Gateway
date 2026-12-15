@@ -18,11 +18,13 @@ using namespace esp32m;
 // Constants for LED behavior
 #define BLINK_INTERVAL_SLOW 600 // Slow blink interval for simple LED (ms)
 #define BLINK_INTERVAL_FAST 190  // Fast blink interval for simple LED (ms)
+#define BLINK_INTERVAL_ALERT 90  // Very fast blink: clock jammed, user action needed (ms)
 
 // Define colors in GRB format (as required by NeoPixel library)
 static constexpr uint32_t COLOR_ORANGE= 0xFF3000;
 static constexpr uint32_t COLOR_BLUE  = 0x0000FF;
 static constexpr uint32_t COLOR_GREEN = 0x00FF00;
+static constexpr uint32_t COLOR_RED   = 0xFF0000;
 static constexpr uint32_t COLOR_OFF   = 0x000000;
 
 // PWM constants for Simple LED
@@ -119,6 +121,15 @@ void LedManager::updateNeoPixel() {
             color = neopixel_blink_status ? COLOR_ORANGE : COLOR_OFF;
             break;
         
+        case LED_STATE_DGT_STUCK:
+            // Very fast blinking red: switch the clock off and wait 5 s; the gateway switches it back on
+            if (current_millis - neopixel_last_update > BLINK_INTERVAL_ALERT) {
+                neopixel_last_update = current_millis;
+                neopixel_blink_status = !neopixel_blink_status;
+            }
+            color = neopixel_blink_status ? COLOR_RED : COLOR_OFF;
+            break;
+
         case LED_STATE_DGT_CONNECTED_BLE_WAITING:
             // Slow blinking blue
             if (current_millis - neopixel_last_update > BLINK_INTERVAL_SLOW) {
@@ -158,6 +169,10 @@ void LedManager::updateSimpleLed() {
         case LED_STATE_DGT_CONNECTING:
             // Fast blinking
             blink_interval = BLINK_INTERVAL_FAST;
+            break;
+
+        case LED_STATE_DGT_STUCK:
+            blink_interval = BLINK_INTERVAL_ALERT;
             break;
 
         case LED_STATE_DGT_CONNECTED_BLE_WAITING:
