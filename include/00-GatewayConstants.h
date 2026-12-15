@@ -95,7 +95,7 @@ constexpr const char* BLE_PROTOCOL_VERSION = "1.1";
 /**
  * @brief Current version of the DGT3000 BLE Gateway application.
  */
-constexpr const char* GATEWAY_APP_VERSION = "0.6beta";
+constexpr const char* GATEWAY_APP_VERSION = "0.7beta";
 
 // =============================================================================
 // BLE SERVICE AND CHARACTERISTIC UUIDS
@@ -223,5 +223,32 @@ constexpr uint32_t I2C_TASK_RECOVERY_DELAY_MS = 1000;
  * @brief Maximum number of recovery attempts before stopping. Set to 0 for unlimited.
  */
 constexpr uint8_t I2C_TASK_MAX_RECOVERY_ATTEMPTS = 0;
+
+/**
+ * @brief If nothing has been heard from the clock for this long, probe its I2C address
+ * to check it is still plugged in and switched on.
+ */
+constexpr uint32_t DGT_LIVENESS_SILENCE_MS = 3000;
+
+/**
+ * @brief Minimum interval between two liveness probes in milliseconds.
+ */
+constexpr uint32_t DGT_PROBE_INTERVAL_MS = 2000;
+
+/**
+ * @brief Consecutive failed probes before the clock is treated as disconnected.
+ */
+constexpr uint8_t DGT_PROBE_MAX_FAILURES = 2;
+
+/**
+ * @brief Consecutive "jammed clock" connection attempts before the LED asks the user
+ * to switch the clock off and on.
+ */
+constexpr uint16_t DGT_STUCK_SIGNAL_AFTER = 2;
+
+/**
+ * @brief Rebuild the I2C peripherals after this many failed connection attempts in a row.
+ */
+constexpr uint16_t DGT_REINIT_AFTER_FAILURES = 3;
 
 #endif // BLE_GATEWAY_CONSTANTS_H

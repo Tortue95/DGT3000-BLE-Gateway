@@ -22,6 +22,11 @@
 #define DGT_DEBUG
 #include <Arduino.h>
 #include <Wire.h>
+#include <atomic>
+
+// Log through the gateway logger. A plain #include is needed so PlatformIO's
+// dependency finder adds the logger to this library's include path.
+#include <logging.hpp>
 
 // DGT3000 I2C Configuration
 #define DGT3000_I2C_ADDRESS     0x08    ///< Main I2C address of the DGT3000 clock.
@@ -47,6 +52,27 @@
 #define DGT3000_RETRY_DELAY_MS          100 ///< Delay between command retries.
 #define DGT3000_ADDRESS_SWITCH_DELAY_MS 10  ///< Delay for I2C slave address switching.
 #define DGT3000_COMMAND_DELAY_MS        25   ///< Delay between sending configuration commands.
+#define DGT3000_HELLO_TIMEOUT_MS        100 ///< Timeout for the clock's hello after a wake-up ping.
+#define DGT3000_BUS_FREE_TIMEOUT_US     10000 ///< Max time to wait for the shared bus to go idle before sending.
+#define DGT3000_BUS_QUIET_US            100 ///< Both lines must stay high this long before we treat the bus as free.
+#define DGT3000_CONFIG_MAX_WAKES        3   ///< Wake-up pings allowed during one configure() call.
+#define DGT3000_CONFIG_MAX_SETCC        3   ///< Set Central Control attempts allowed during one configure() call.
+#define DGT3000_CONFIG_MAX_BUS_RESETS   1   ///< Bus recoveries allowed during one configure() call.
+#define DGT3000_CONFIG_MAX_COLLISIONS   5   ///< Collided/garbled sends tolerated during one configure() call.
+#define DGT3000_INSERTION_SETTLE_MS     1500 ///< Quiet time after a busy bus (jack being inserted).
+#define DGT3000_POWER_CYCLE_DELAY_MS    500  ///< Wait after power-off before waking the clock again.
+#define DGT3000_ACK_POSITIVE            0x08 ///< Status byte of a positive ACK.
+
+// Detailed result of a single low-level transmission (see transmit()).
+enum DGTTxResult {
+    DGT_TX_OK = 0,           ///< Sent and (if requested) a positive ACK was received.
+    DGT_TX_SILENT,           ///< Address not acknowledged: nothing on the bus (clock off or unplugged).
+    DGT_TX_COLLISION,        ///< Transmission failed for another reason (arbitration lost, data NACK...).
+    DGT_TX_BUS_BUSY,         ///< Lines never went idle: plug half inserted or bus stuck low.
+    DGT_TX_NO_ACK,           ///< Sent, but no ACK message came back in time.
+    DGT_TX_NEGATIVE_ACK,     ///< Sent and ACKed, but the clock refused the command.
+    DGT_TX_HW_ERROR          ///< An ESP32 I2C peripheral failed to (re)start; begin() must be called again.
+};
 
 // Error codes
 enum DGTError {
@@ -103,14 +129,14 @@ enum DGTRunMode {
 
 // Debug logging configuration
 #ifdef DGT_DEBUG
-    #define DGT_LOG(msg) log_i(msg)
-    #define DGT_LOG_F(fmt, ...) log_i(fmt, ##__VA_ARGS__)
-    #define DGT_LOG_INFO(msg) log_i(msg)
-    #define DGT_LOG_INFO_F(fmt, ...) log_i(fmt, ##__VA_ARGS__)
-    #define DGT_LOG_DEBUG(msg) log_d(msg)
-    #define DGT_LOG_DEBUG_F(fmt, ...) log_d(fmt, ##__VA_ARGS__)
-    #define DGT_LOG_DEBUG_LN(msg) log_d(msg)
-    #define DGT_LOG_DEBUG_LN_F(fmt, ...) log_d(fmt, ##__VA_ARGS__)
+    #define DGT_LOG(msg) esp32m::Logging::system().logf(esp32m::LogLevel::Info, "%s", msg)
+    #define DGT_LOG_F(fmt, ...) esp32m::Logging::system().logf(esp32m::LogLevel::Info, fmt, ##__VA_ARGS__)
+    #define DGT_LOG_INFO(msg) esp32m::Logging::system().logf(esp32m::LogLevel::Info, "%s", msg)
+    #define DGT_LOG_INFO_F(fmt, ...) esp32m::Logging::system().logf(esp32m::LogLevel::Info, fmt, ##__VA_ARGS__)
+    #define DGT_LOG_DEBUG(msg) esp32m::Logging::system().logf(esp32m::LogLevel::Debug, "%s", msg)
+    #define DGT_LOG_DEBUG_F(fmt, ...) esp32m::Logging::system().logf(esp32m::LogLevel::Debug, fmt, ##__VA_ARGS__)
+    #define DGT_LOG_DEBUG_LN(msg) esp32m::Logging::system().logf(esp32m::LogLevel::Debug, "%s", msg)
+    #define DGT_LOG_DEBUG_LN_F(fmt, ...) esp32m::Logging::system().logf(esp32m::LogLevel::Debug, fmt, ##__VA_ARGS__)
 #else
     #define DGT_LOG(msg)
     #define DGT_LOG_F(fmt, ...)
@@ -167,7 +193,34 @@ public:
      * This includes waking the clock, taking central control, and setting an initial state.
      * @return true if configuration is successful, false otherwise.
      */
-    bool configure();
+    bool configure(bool resetTime = true);
+
+    /**
+     * @brief Checks that something answers on the clock's I2C address (address-only write).
+     * Used to notice the jack being unplugged or the clock being switched off.
+     * @return true if the clock acknowledged its address.
+     */
+    bool probe();
+
+    /**
+     * @brief Milliseconds since the last valid message was received from the clock.
+     */
+    uint32_t msSinceLastMessage();
+
+    /**
+     * @brief Frees a stuck bus (9 SCL pulses + STOP) and restarts both I2C peripherals.
+     * @return true if both lines are high afterwards.
+     */
+    bool recoverBus();
+    /// Clock a bus reset and drop both I2C peripherals so the next begin() rebuilds them.
+    void forceReinit();
+    /// Messages heard from the clock since the last configure() started.
+    uint32_t messagesHeardSinceConfigure() { return _rxCount; }
+
+    /**
+     * @brief Whether begin() has completed successfully.
+     */
+    bool isInitialized();
 
     /**
      * @brief Sends a "Change State" command to the clock, expecting an ACK.
@@ -397,9 +450,14 @@ private:
     TwoWire* _i2cSlave;
 
     // ACK tracking
-    volatile uint8_t _receivedAckCmd;
-    volatile bool _newAckReceived;
+    // Last ACK from the clock, published by the receive callback as one value so the
+    // waiting task never sees a command from one reply and a status from another:
+    // bit 16 = valid, bits 15..8 = command, bits 7..0 = status. 0 = no ACK.
+    std::atomic<uint32_t> _ackWord;
+    uint8_t _lastAckStatus;         ///< Status byte of the ACK consumed by the last successful waitForAck().
     volatile bool _newPingResponseReceived;
+    volatile uint32_t _lastRxMillis;
+    volatile uint32_t _rxCount;      ///< Messages received since configure() started (0 = clock jammed).
 
     // Data event tracking
     volatile bool _newTimeAvailable;
@@ -415,7 +473,8 @@ private:
     } _rxData;
 
     // Slave I2C management
-    void setSlaveListenAddress(uint8_t address);
+    bool setSlaveListenAddress(uint8_t address);
+    void markHardwareFailed(const char* why);
 
     // I2C message processing
     void onSlaveReceive(int bytesReceived);
@@ -425,6 +484,16 @@ private:
     void processTimeMessage(uint8_t* buffer, uint8_t length);
     void processButtonMessage(uint8_t* buffer, uint8_t length);
     bool waitForAck(uint8_t expectedCmd, uint32_t timeout_ms = DGT3000_ACK_TIMEOUT_MS);
+
+    // Low-level transmission with bus arbitration and detailed result.
+    DGTTxResult transmit(const uint8_t* cmd, int length, uint8_t ackListenAddress,
+                         uint8_t expectedAckCmd, bool waitAck, uint8_t targetAddress = DGT3000_I2C_ADDRESS);
+    bool waitForBusFree();
+    bool linesHigh();
+    DGTTxResult mode25();
+    DGTTxResult setCentralControlChecked();
+    DGTTxResult wake();
+    bool configureImpl(bool resetTime, bool allowPowerCycle);
 
     // Internal helper methods
     void resetRxData();
